@@ -1,0 +1,6 @@
+# Section 2 · predictions recorded before running the matrix.
+# n_workers follows the local check's suggestion (8).
+n_workers: 8
+w1_route_cost:   {threads: 1.0, processes: 3.5, async: 1.0, why: "Pure-Python arithmetic holds the GIL, so threads and async should stay near sequential speed; processes can use several cores, with overhead limiting the gain."}
+w2_checksum:     {threads: 5.0, processes: 3.5, async: 1.0, why: "hashlib performs the bulk SHA-256 work in C and releases the GIL, so threads should scale well; processes add startup and data-transfer overhead, while async cannot overlap CPU work."}
+w3_remote_call:  {threads: 5.5, processes: 5.0, async: 6.0, why: "Each task mostly waits on a 60 ms socket round trip, so concurrency should improve throughput; async and threads can overlap waits, while processes add more overhead."}
