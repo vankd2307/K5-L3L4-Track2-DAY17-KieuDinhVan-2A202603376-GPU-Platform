@@ -1,0 +1,48 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: parcel-ingest
+  namespace: logix
+spec:
+  replicas: 2
+  selector:
+    matchLabels: {app: parcel-ingest}
+  template:
+    metadata:
+      labels: {app: parcel-ingest}
+    spec:
+      containers:
+        - name: ingest
+          image: registry.example.com/logix/parcel-ingest:1.0.0
+          ports:
+            - containerPort: 8000
+          resources:
+            requests: {cpu: "1", memory: 512Mi}
+            limits: {cpu: "1", memory: 512Mi}
+          readinessProbe:
+            httpGet: {path: /ready, port: 8000}
+            periodSeconds: 2
+---
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: parcel-ingest
+  namespace: logix
+spec:
+  scaleTargetRef:
+    name: parcel-ingest
+  minReplicaCount: 2
+  maxReplicaCount: 12
+  cooldownPeriod: 600          # scale down slowly: avoid paying cold start again
+  triggers:
+    - type: prometheus           # in-flight requests per pod, not CPU
+      metadata:
+        serverAddress: http://prometheus.monitoring:9090
+        query: sum(parcel_ingest_inflight)
+        threshold: "2"
+    - type: cron                 # pre-scale before the shift-start unloading burst
+      metadata:
+        timezone: Asia/Ho_Chi_Minh
+        start: "45 5 * * *"
+        end: "0 9 * * *"
+        desiredReplicas: "7"

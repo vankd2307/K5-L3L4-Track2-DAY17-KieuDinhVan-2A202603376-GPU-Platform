@@ -1,0 +1,25 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: parcel-router
+  namespace: logix
+spec:
+  replicas: 2
+  selector:
+    matchLabels: {app: parcel-router}
+  template:
+    metadata:
+      labels: {app: parcel-router}
+    spec:
+      containers:
+        - name: router
+          image: registry.example.com/logix/parcel-router:1.0.0
+          env:
+            - {name: DIVERTER_TIMEOUT_MS, value: "150"}
+            - {name: FALLBACK_LANE, value: "manual"}
+          resources:
+            requests: {cpu: 500m, memory: 256Mi}
+            limits: {cpu: 500m, memory: 256Mi}
+          readinessProbe:
+            tcpSocket: {port: 9000}
+            periodSeconds: 5

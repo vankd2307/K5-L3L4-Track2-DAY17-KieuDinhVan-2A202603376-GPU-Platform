@@ -1,0 +1,71 @@
+# Section 3 · machine-readable half of the design. The checker recomputes every number here.
+# DESIGN.md explains WHY.
+app:
+  name: "LogiX-VN parcel image classifier"
+  one_line: "Cameras at sorting lines photograph each parcel; the service returns its class so the diverter routes it before it reaches the gate."
+load:
+  peak_rps: 600       # 300 sorting lines x 2 parcels/s at the morning unloading peak (100x one pilot line pair)
+  peak_to_avg: 3      # shifts: unloading burst 06:00-09:00, quiet overnight
+  slo_p95_ms: 200     # parcel travels ~0.4 m between camera and diverter at 2 m/s: decision must arrive in < 200 ms
+  assumption_why: "Line speed and parcels/s per line come from the pilot station; 300 lines = 100x the 3 pilot lines. If wrong, replicas scale linearly with peak_rps."
+tiers:
+  - name: ingest
+    kind: Deployment
+    bound: cpu          # JPEG decode + crop in Python, scales poorly with processes (S2: S(8)=2.63)
+    load_share: 1.0
+    per_replica_rps: 150
+    target_util: 0.6
+    replicas_peak: 7    # ceil(600*1.0 / (150*0.6)) = 7
+    replicas_min: 2
+    latency_s: 0.02
+    in_flight: 12       # 600 * 0.02
+    cold_start_s: 10
+    scale_signal: concurrency
+    gpu: {type: none, per_replica: 0, sharing: none}
+  - name: classifier
+    kind: InferenceService
+    bound: gpu
+    load_share: 1.0
+    per_replica_rps: 22451   # S1 X_gpu_img_s, ResNet-18 fp16 batch 256 on T4
+    target_util: 0.5
+    replicas_peak: 1    # ceil(600 / (22451*0.5)) = 1; a 2nd replica runs for availability, not capacity
+    replicas_min: 1
+    latency_s: 0.03     # 20 ms batching window + p95 9.2 ms per batch
+    in_flight: 18       # 600 * 0.03
+    cold_start_s: 60    # node/image pull + CUDA init; model load+first batch alone is T_cold = 0.21 s
+    scale_signal: queue_depth
+    gpu: {type: T4, per_replica: 1, sharing: dedicated}
+  - name: router
+    kind: Deployment
+    bound: io           # writes result to the PLC/diverter and the tracking DB
+    load_share: 1.0
+    per_replica_rps: 500
+    target_util: 0.7
+    replicas_peak: 2    # ceil(600 / (500*0.7)) = 2
+    replicas_min: 2
+    latency_s: 0.01
+    in_flight: 6        # 600 * 0.01
+    cold_start_s: 5
+    scale_signal: queue_depth
+    gpu: {type: none, per_replica: 0, sharing: none}
+evidence:
+  from_s1: {X_gpu_img_s: 22451.135748547033, T_cold_s: 0.2080562569999529}
+  from_s2: {queue_policy_p95_wait_s: 1, cpu_policy_p95_wait_s: 176}
+cost:
+  gpu_hour_usd: 0.53            # T4 + host VM, on-demand
+  gpu_hours_per_day_min: 24     # 1 classifier replica all day
+  gpu_hours_per_day_peak: 48    # 2 replicas (N+1) all day
+  usd_per_1k_requests: 0.0015   # 48 h * 0.53 / (600/3 rps * 86400 s / 1000) = 25.44 / 17280
+failure_modes:
+  - what: "Glare or a dirty lens at one camera makes that line's images unreadable"
+    detect: "per-line share of predictions with confidence < 0.6 above 10 % for 2 min"
+    respond: "divert that line's parcels to the manual lane and page the station lead; other lines unaffected"
+  - what: "Shift-start unloading burst arrives faster than new pods become Ready"
+    detect: "queue depth > lambda * cold_start (backlog that cold start cannot absorb) or p95 > 200 ms"
+    respond: "scheduled pre-scale 15 min before each shift; KEDA on queue depth, not CPU; scale down only after 10 min"
+  - what: "The T4 node is preempted or hits an Xid error mid-shift"
+    detect: "readinessProbe fails, classifier ready replicas < 1, GPU Xid in node logs"
+    respond: "second replica in another zone takes traffic; parcels without a decision go to the manual lane, never to a wrong gate"
+  - what: "A new parcel type (e.g. oversized bags) after a client onboarding drifts predictions"
+    detect: "daily class-distribution shift vs last week; manual-lane correction rate"
+    respond: "canary new model version on 5 % of lines, roll back on correction-rate increase"

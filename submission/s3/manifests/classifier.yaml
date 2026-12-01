@@ -1,0 +1,38 @@
+apiVersion: serving.kserve.io/v1beta1
+kind: InferenceService
+metadata:
+  name: parcel-classifier
+  namespace: logix
+spec:
+  predictor:
+    minReplicas: 2            # N+1 for availability; 1 replica covers peak capacity
+    maxReplicas: 4
+    scaleMetric: concurrency
+    scaleTarget: 64
+    containers:
+      - name: classifier
+        image: registry.example.com/logix/parcel-classifier:1.0.0
+        args: ["--batch", "256", "--max-batch-wait-ms", "20", "--dtype", "fp16"]
+        ports:
+          - containerPort: 8080
+        resources:
+          requests: {cpu: "4", memory: 8Gi, nvidia.com/gpu: 1}
+          limits: {cpu: "4", memory: 8Gi, nvidia.com/gpu: 1}
+        readinessProbe:           # /ready only returns 200 after weights load AND a warm-up batch runs
+          httpGet: {path: /ready, port: 8080}
+          initialDelaySeconds: 5
+          periodSeconds: 2
+          failureThreshold: 3
+        livenessProbe:
+          httpGet: {path: /healthz, port: 8080}
+          periodSeconds: 10
+    nodeSelector:
+      cloud.google.com/gke-accelerator: nvidia-tesla-t4
+    tolerations:
+      - {key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}
+    topologySpreadConstraints:
+      - maxSkew: 1
+        topologyKey: topology.kubernetes.io/zone
+        whenUnsatisfiable: ScheduleAnyway
+        labelSelector:
+          matchLabels: {serving.kserve.io/inferenceservice: parcel-classifier}
