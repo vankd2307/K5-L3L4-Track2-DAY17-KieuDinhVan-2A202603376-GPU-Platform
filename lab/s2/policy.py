@@ -50,15 +50,44 @@ def policy_cpu(obs: Obs, mem: dict) -> int:
 
 
 def policy_queue(obs: Obs, mem: dict) -> int:
-    """TODO (section 2, stage 6): scale on the work that is waiting, not on CPU.
+    """Scale on the work that is waiting, not on CPU.
 
-    Things a good answer thinks about (no formula given on purpose):
-      * how much work one worker clears per decision interval
-      * workers that are still starting will help soon, but not now
-      * a burst that lasts less than one cold start
-      * scaling down too eagerly, then paying the cold start again
+    1. Arrival rate estimate: what was served plus how fast the queue grew since the last
+       decision (CPU only sees the served part, so it misses a growing queue).
+    2. Steady-state workers for that rate at a target utilisation, plus extra workers to
+       drain the backlog within a horizon. Workers still starting are already counted in
+       the total we return, so they are neither forgotten nor added twice.
+    3. Scale down only after the lower recommendation has held for a window tied to the
+       cold start: dropping a worker we need again soon costs a full cold start.
     """
-    raise NotImplementedError("TODO: section 2, stage 6")
+    rho = 0.85                                   # how hot we run ready workers
+    per_decision = obs.capacity * DECIDE_EVERY   # tasks one worker clears per interval
+
+    prev_wait = mem.get("prev_waiting", obs.waiting)
+    growth = max(0.0, (obs.waiting - prev_wait) / DECIDE_EVERY)
+    rate = obs.running + growth
+    # smooth to ignore one noisy second, but follow increases immediately
+    rate_s = max(rate, 0.5 * rate + 0.5 * mem.get("rate_s", rate))
+    mem["rate_s"] = rate_s
+    mem["prev_waiting"] = obs.waiting
+
+    steady = rate_s / (obs.capacity * rho)
+    # backlog: clear it within roughly one cold start (new workers are not useful sooner)
+    horizon = max(DECIDE_EVERY, obs.cold_s)
+    drain = obs.waiting / (obs.capacity * horizon)
+    desired = math.ceil(steady + drain) if (steady + drain) > 0 else MIN_WORKERS
+
+    current = obs.ready + obs.starting
+    hist = mem.setdefault("recs", [])
+    hist.append((obs.t, desired))
+    window = max(2 * DECIDE_EVERY, obs.cold_s)
+    mem["recs"] = hist = [(t, d) for t, d in hist if obs.t - t <= window]
+    if desired < current:
+        if obs.waiting > per_decision:           # still behind: never shrink
+            desired = current
+        else:
+            desired = max(d for _, d in hist)
+    return max(MIN_WORKERS, min(MAX_WORKERS, desired))
 
 
 POLICIES = {"cpu": policy_cpu, "queue": policy_queue}
