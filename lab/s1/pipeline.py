@@ -19,8 +19,6 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 import torchvision
-import torchvision.transforms as T
-from PIL import Image
 
 from lab.common import DATA
 
@@ -32,17 +30,37 @@ MEAN, STD = (0.491, 0.482, 0.447), (0.247, 0.243, 0.262)
 
 
 class ParcelImages(torch.utils.data.Dataset):
+    """Returns raw uint8 32x32x3 images. Resize + normalise happen on the GPU (gpu_preprocess),
+    so the CPU only indexes memory and the PCIe copy is 4x32x32 smaller than float 64x64."""
+
     def __init__(self, split: str):
         d = np.load(DATA / "cifar10k.npz")
-        self.x, self.y = d[f"x_{split}"], d[f"y_{split}"]
-        self.tf = T.Compose([T.ToTensor(), T.Normalize(MEAN, STD)])
+        self.x = torch.from_numpy(d[f"x_{split}"])                  # N,32,32,3 uint8
+        self.y = torch.from_numpy(d[f"y_{split}"].astype(np.int64))
 
     def __len__(self):
         return len(self.y)
 
     def __getitem__(self, i):
-        img = Image.fromarray(self.x[i]).resize((IMAGE_SIZE, IMAGE_SIZE), Image.BILINEAR)
-        return self.tf(img), int(self.y[i])
+        return self.x[i], self.y[i]
+
+
+_NORM = {}
+
+
+def gpu_preprocess(x):
+    """uint8 NHWC on device -> normalised float NCHW at IMAGE_SIZE, matching the PIL path:
+    bilinear upsample (half-pixel centres, like PIL), round to uint8 levels, /255, normalise."""
+    key = (x.device, IMAGE_SIZE)
+    if key not in _NORM:
+        mean = torch.tensor(MEAN, device=x.device).view(1, 3, 1, 1)
+        std = torch.tensor(STD, device=x.device).view(1, 3, 1, 1)
+        _NORM[key] = (mean, std)
+    mean, std = _NORM[key]
+    x = x.permute(0, 3, 1, 2).float()
+    x = F.interpolate(x, size=(IMAGE_SIZE, IMAGE_SIZE), mode="bilinear", align_corners=False)
+    x = x.round_().clamp_(0, 255).div_(255)
+    return (x - mean) / std
 
 
 def build_model() -> torch.nn.Module:
@@ -68,7 +86,7 @@ def train_one_epoch(model, opt, loader, device) -> list[float]:
     losses = []
     for step, (x, y) in enumerate(loader):
         x, y = x.to(device), y.to(device)
-        loss = F.cross_entropy(model(x), y)
+        loss = F.cross_entropy(model(gpu_preprocess(x)), y)
         opt.zero_grad()
         loss.backward()
         opt.step()
@@ -84,4 +102,4 @@ def prepare_for_inference(model, device):
 
 @torch.no_grad()
 def infer_step(model, x):
-    return model(x)
+    return model(gpu_preprocess(x))
